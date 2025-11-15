@@ -1,0 +1,300 @@
+# Cloud Build configuration for Smart Home Frontend - PRODUCTION
+# This file enables deployment to Cloud Run production on main branch push
+# REQUIRES MANUAL APPROVAL in trigger settings
+#
+# Setup:
+# 1. Connect your GitHub repo to Cloud Build
+# 2. Create a trigger for 'main' branch pointing to this file
+# 3. Enable "Require approval before build" in trigger settings
+# 4. Set substitution variables in trigger settings
+
+steps:
+  # Step 1: Get backend production IP from GKE
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'get-backend-ip'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        echo "🔍 Getting backend production service IP..."
+        
+        # Get GKE credentials
+        gcloud container clusters get-credentials ${_GKE_CLUSTER_NAME} \
+          --zone ${_GKE_ZONE} \
+          --project $PROJECT_ID
+        
+        # Get backend service internal IP
+        BACKEND_IP=$(kubectl get service smart-home-backend-production \
+          -n smart-home-production \
+          -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || echo "")
+        
+        if [ -z "$BACKEND_IP" ]; then
+          echo "❌ Backend production service not found or IP not assigned"
+          echo "Deploy backend to production first!"
+          exit 1
+        fi
+        
+        echo "✅ Backend IP: $BACKEND_IP"
+        echo "BACKEND_IP=$BACKEND_IP" > /workspace/backend_ip.txt
+        echo "export BACKEND_IP=$BACKEND_IP" >> /workspace/env_vars.sh
+
+  # Step 2: Build the Docker image
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-image'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        source /workspace/env_vars.sh
+        BACKEND_URL="http://$BACKEND_IP"
+        
+        echo "🔨 Building Production Docker image..."
+        echo "Backend URL: $BACKEND_URL"
+        
+        docker build \
+          -t us-central1-docker.pkg.dev/$PROJECT_ID/smart-home/smart-home-frontend:production-$SHORT_SHA \
+          -t us-central1-docker.pkg.dev/$PROJECT_ID/smart-home/smart-home-frontend:production-latest \
+          -t us-central1-docker.pkg.dev/$PROJECT_ID/smart-home/smart-home-frontend:latest \
+          --build-arg BACKEND_URL="$BACKEND_URL" \
+          --cache-from us-central1-docker.pkg.dev/$PROJECT_ID/smart-home/smart-home-frontend:production-latest \
+          .
+    waitFor: ['get-backend-ip']
+    timeout: 1200s
+
+  # Step 3: Push the image to Artifact Registry
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-image'
+    args:
+      - 'push'
+      - '--all-tags'
+      - 'us-central1-docker.pkg.dev/$PROJECT_ID/smart-home/smart-home-frontend'
+    waitFor: ['build-image']
+
+  # Step 4: Deploy to Cloud Run Production
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'deploy-cloud-run'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        source /workspace/env_vars.sh
+        BACKEND_URL="http://$BACKEND_IP"
+        
+        echo "🚀 Deploying to Cloud Run Production..."
+        echo "Backend URL: $BACKEND_URL"
+        
+        gcloud run deploy smart-home-frontend-production \
+          --image us-central1-docker.pkg.dev/$PROJECT_ID/smart-home/smart-home-frontend:production-$SHORT_SHA \
+          --region ${_REGION} \
+          --platform managed \
+          --allow-unauthenticated \
+          --port 3000 \
+          --memory ${_MEMORY:-1Gi} \
+          --cpu ${_CPU:-2} \
+          --min-instances ${_MIN_INSTANCES:-1} \
+          --max-instances ${_MAX_INSTANCES:-10} \
+          --set-env-vars "BACKEND_URL=$BACKEND_URL,NODE_ENV=production,NEXT_PUBLIC_APP_NAME=Smart Home Manager" \
+          --timeout 300 \
+          --concurrency 80 \
+          --vpc-connector ${_VPC_CONNECTOR} \
+          --vpc-egress private-ranges-only \
+          --tag "sha-$SHORT_SHA" \
+          --revision-suffix "prod-$SHORT_SHA" \
+          --no-traffic
+        
+        echo "✅ New revision deployed (no traffic yet)"
+        
+        # Get the service URL
+        SERVICE_URL=$(gcloud run services describe smart-home-frontend-production \
+          --region ${_REGION} \
+          --format 'value(status.url)')
+        
+        echo "Service URL: $SERVICE_URL"
+        echo "$SERVICE_URL" > /workspace/service_url.txt
+        
+        # Get the new revision name
+        NEW_REVISION=$(gcloud run services describe smart-home-frontend-production \
+          --region ${_REGION} \
+          --format 'value(status.latestCreatedRevisionName)')
+        
+        echo "New Revision: $NEW_REVISION"
+        echo "$NEW_REVISION" > /workspace/new_revision.txt
+    waitFor: ['push-image']
+
+  # Step 5: Test the new revision (before sending traffic)
+  - name: 'gcr.io/cloud-builders/curl'
+    id: 'test-new-revision'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        SERVICE_URL=$(cat /workspace/service_url.txt)
+        NEW_REVISION=$(cat /workspace/new_revision.txt)
+        
+        # Get the revision-specific URL
+        REVISION_URL=$(gcloud run services describe smart-home-frontend-production \
+          --region ${_REGION} \
+          --format "value(status.traffic[0].url)")
+        
+        echo "🔍 Testing new revision at: $REVISION_URL"
+        
+        for i in {1..15}; do
+          STATUS=$(curl -o /dev/null -s -w "%{http_code}" "$REVISION_URL" || echo "000")
+          if [ "$STATUS" = "200" ]; then
+            echo "✅ Health check passed (HTTP 200)"
+            exit 0
+          fi
+          echo "⏳ Attempt $i/15: HTTP $STATUS"
+          sleep 10
+        done
+        
+        echo "❌ Health check failed - NOT sending traffic to new revision"
+        exit 1
+    waitFor: ['deploy-cloud-run']
+
+  # Step 6: Gradually shift traffic to new revision
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'shift-traffic'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        NEW_REVISION=$(cat /workspace/new_revision.txt)
+        
+        echo "🔄 Gradually shifting traffic to new revision..."
+        
+        # Shift 25% traffic
+        echo "Sending 25% traffic to new revision..."
+        gcloud run services update-traffic smart-home-frontend-production \
+          --region ${_REGION} \
+          --to-revisions $NEW_REVISION=25
+        
+        sleep 30
+        
+        # Shift 50% traffic
+        echo "Sending 50% traffic to new revision..."
+        gcloud run services update-traffic smart-home-frontend-production \
+          --region ${_REGION} \
+          --to-revisions $NEW_REVISION=50
+        
+        sleep 30
+        
+        # Shift 100% traffic
+        echo "Sending 100% traffic to new revision..."
+        gcloud run services update-traffic smart-home-frontend-production \
+          --region ${_REGION} \
+          --to-latest
+        
+        echo "✅ Traffic fully shifted to new revision"
+    waitFor: ['test-new-revision']
+
+  # Step 7: Update backend CORS origins
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'update-backend-cors'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        SERVICE_URL=$(cat /workspace/service_url.txt)
+        
+        echo "🔄 Updating backend CORS to allow: $SERVICE_URL"
+        
+        # Get GKE credentials
+        gcloud container clusters get-credentials ${_GKE_CLUSTER_NAME} \
+          --zone ${_GKE_ZONE} \
+          --project $PROJECT_ID
+        
+        # Update Helm deployment with new CORS origin
+        helm upgrade smart-home-backend-production \
+          k8s/helm/smart-home-backend \
+          --namespace smart-home-production \
+          --reuse-values \
+          --set config.corsOrigins="$SERVICE_URL,${_CUSTOM_DOMAIN}" \
+          --wait || echo "⚠️  Could not update CORS (manual update may be needed)"
+    waitFor: ['shift-traffic']
+
+  # Step 8: Final verification
+  - name: 'gcr.io/cloud-builders/curl'
+    id: 'final-verification'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        SERVICE_URL=$(cat /workspace/service_url.txt)
+        
+        echo "🔍 Final verification of production deployment..."
+        
+        for i in {1..5}; do
+          STATUS=$(curl -o /dev/null -s -w "%{http_code}" "$SERVICE_URL")
+          if [ "$STATUS" = "200" ]; then
+            echo "✅ Production deployment verified (HTTP 200)"
+            echo ""
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo "🎉 PRODUCTION DEPLOYMENT SUCCESSFUL!"
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo ""
+            echo "Service URL: $SERVICE_URL"
+            echo ""
+            exit 0
+          fi
+          echo "⏳ Attempt $i/5: HTTP $STATUS"
+          sleep 5
+        done
+        
+        echo "⚠️  Production verification returned unexpected status"
+        echo "Manual verification recommended"
+        exit 1
+    waitFor: ['update-backend-cors']
+
+  # Step 9: Tag successful production deployment
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'tag-success'
+    args:
+      - 'tag'
+      - 'us-central1-docker.pkg.dev/$PROJECT_ID/smart-home/smart-home-frontend:production-$SHORT_SHA'
+      - 'us-central1-docker.pkg.dev/$PROJECT_ID/smart-home/smart-home-frontend:production-stable'
+    waitFor: ['final-verification']
+
+  # Step 10: Push stable tag
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-stable-tag'
+    args:
+      - 'push'
+      - 'us-central1-docker.pkg.dev/$PROJECT_ID/smart-home/smart-home-frontend:production-stable'
+    waitFor: ['tag-success']
+
+# Build options
+options:
+  machineType: 'N1_HIGHCPU_8'
+  logging: CLOUD_LOGGING_ONLY
+  dynamicSubstitutions: true
+
+# Substitution variables (set in trigger or use defaults)
+substitutions:
+  _REGION: 'us-central1'
+  _MEMORY: '1Gi'
+  _CPU: '2'
+  _MIN_INSTANCES: '1'
+  _MAX_INSTANCES: '10'
+  _VPC_CONNECTOR: 'smart-home-vpc-connector'
+  _GKE_CLUSTER_NAME: 'smart-home-cluster'
+  _GKE_ZONE: 'us-central1-a'
+  _CUSTOM_DOMAIN: 'https://yourdomain.com'
+
+# Images to push to registry
+images:
+  - 'us-central1-docker.pkg.dev/$PROJECT_ID/smart-home/smart-home-frontend:production-$SHORT_SHA'
+  - 'us-central1-docker.pkg.dev/$PROJECT_ID/smart-home/smart-home-frontend:production-latest'
+  - 'us-central1-docker.pkg.dev/$PROJECT_ID/smart-home/smart-home-frontend:latest'
+
+# Overall timeout
+timeout: 2400s
+
+# Tags for organization
+tags:
+  - 'smart-home'
+  - 'frontend'
+  - 'cloud-run'
+  - 'production'
+  - 'nextjs'
+
