@@ -13,7 +13,7 @@ import { NextRequest, NextResponse } from 'next/server';
 
 // Backend URL - this is the internal GKE service IP (private)
 // Accessible only from Cloud Run via VPC Connector
-const BACKEND_URL = process.env.BACKEND_URL || 'http://10.128.0.10';
+const BACKEND_URL = process.env.BACKEND_URL || 'http://10.128.0.13';
 
 // List of headers we should NOT forward to backend
 const HEADERS_TO_SKIP = new Set([

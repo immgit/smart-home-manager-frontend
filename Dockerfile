@@ -23,7 +23,7 @@ COPY . .
 
 # Accept build argument for backend URL (used by API routes on server-side)
 # This is the internal GKE backend IP (private, accessible via VPC Connector)
-ARG BACKEND_URL=http://10.128.0.10
+ARG BACKEND_URL=http://10.128.0.13
 ENV BACKEND_URL=$BACKEND_URL
 
 # NEXT_PUBLIC_API_URL is no longer needed - we use relative URLs
@@ -57,7 +57,7 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
 # Copy public folder (for static assets)
-COPY --from=builder --chown=nextjs:nodejs /app/public ./public
+#COPY --from=builder --chown=nextjs:nodejs /app/public ./public
 
 # Switch to non-root user
 USER nextjs
