@@ -61,7 +61,7 @@ export default function AIControlPage() {
       const userData = await api.getCurrentUser();
       setUser(userData);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load user');
+      setError(err instanceof Error ? err.message : 'Failed to load user!');
       if (err instanceof Error && err.message.includes('401')) {
         router.push('/login');
       }
